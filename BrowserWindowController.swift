@@ -6,10 +6,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
 
     private let browserViewController: BrowserViewController
 
-    init() {
+    var currentURL: URL { browserViewController.currentURL }
+
+    init(initialURL: URL? = nil, initialSelectionURL: URL? = nil) {
         let savedPath = UserDefaults.standard.string(forKey: "lastDirectory")
-        let initialURL = savedPath.map(URL.init(fileURLWithPath:)) ?? FileManager.default.homeDirectoryForCurrentUser
-        browserViewController = BrowserViewController(initialURL: initialURL)
+        let startingURL = initialURL
+            ?? savedPath.map(URL.init(fileURLWithPath:))
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        browserViewController = BrowserViewController(
+            initialURL: startingURL,
+            initialSelectionURL: initialSelectionURL
+        )
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: 760),
@@ -18,7 +25,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         window.title = "WExplorer"
-        window.minSize = NSSize(width: 1200, height: 760)
+        window.minSize = NSSize(width: 800, height: 600)
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentViewController = browserViewController
         window.setFrameAutosaveName("WExplorerMainWindow")

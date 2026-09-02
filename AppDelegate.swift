@@ -15,23 +15,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        NSApp.servicesProvider = self
         installMainMenu()
         openWindow()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        openURLs(urls)
+    }
+
+    func application(_ application: NSApplication, openFile filename: String) -> Bool {
+        openURLs([URL(fileURLWithPath: filename)])
+        return true
+    }
+
+    func application(_ application: NSApplication, openUrls urls: [URL]) {
+        openURLs(urls)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { openWindow() }
+        return true
+    }
+
     @objc private func openWindow() {
-        let controller = BrowserWindowController()
+        let inheritedURL = (NSApp.keyWindow?.windowController as? BrowserWindowController)?.currentURL
+            ?? windows.first(where: { $0.window?.isVisible == true })?.currentURL
+        createWindow(initialURL: inheritedURL, initialSelectionURL: nil)
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu(title: "WExplorer")
+        let item = NSMenuItem(title: "创建新窗口", action: #selector(openWindow), keyEquivalent: "")
+        item.target = self
+        menu.addItem(item)
+        return menu
+    }
+
+    private func createWindow(initialURL: URL?, initialSelectionURL: URL?) {
+        let controller = BrowserWindowController(
+            initialURL: initialURL,
+            initialSelectionURL: initialSelectionURL
+        )
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller else { return }
             self.windows.removeAll { $0 === controller }
         }
         windows.append(controller)
         controller.showWindow(nil)
+    }
+
+    private func openURLs(_ urls: [URL]) {
+        var opened = false
+        for url in urls {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { continue }
+            if isDirectory.boolValue {
+                createWindow(initialURL: url.standardizedFileURL, initialSelectionURL: nil)
+            } else {
+                createWindow(
+                    initialURL: url.deletingLastPathComponent().standardizedFileURL,
+                    initialSelectionURL: url.standardizedFileURL
+                )
+            }
+            opened = true
+        }
+        if opened { NSApp.activate(ignoringOtherApps: true) }
+    }
+
+    @objc func openInWExplorer(_ pasteboard: NSPasteboard, userData: String?, error: UnsafeMutablePointer<NSString?>) {
+        let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [
+            .urlReadingFileURLsOnly: true
+        ]) as? [URL]) ?? []
+        guard !urls.isEmpty else {
+            error.pointee = "没有收到可打开的文件或目录。" as NSString
+            return
+        }
+        openURLs(urls)
     }
 
     private func installMainMenu() {
@@ -49,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "文件")
         let newWindow = NSMenuItem(title: "新建窗口", action: #selector(openWindow), keyEquivalent: "n")
         newWindow.target = self
-        newWindow.keyEquivalentModifierMask = .control
+        newWindow.keyEquivalentModifierMask = .command
         fileMenu.addItem(newWindow)
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -57,7 +122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(fileItem)
 
         let editItem = NSMenuItem()
-        editItem.submenu = NSMenu(title: "编辑")
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(commandItem("撤销", action: #selector(UndoManager.undo), key: "z", modifiers: .command))
+        editMenu.addItem(commandItem("重做", action: #selector(UndoManager.redo), key: "Z", modifiers: [.command, .shift]))
+        editMenu.addItem(.separator())
+        editMenu.addItem(commandItem("剪切", action: #selector(NSText.cut(_:)), key: "x", modifiers: .command))
+        editMenu.addItem(commandItem("复制", action: #selector(NSText.copy(_:)), key: "c", modifiers: .command))
+        editMenu.addItem(commandItem("粘贴", action: #selector(NSText.paste(_:)), key: "v", modifiers: .command))
+        editMenu.addItem(commandItem("全选", action: #selector(NSText.selectAll(_:)), key: "a", modifiers: .command))
+        editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
         let viewItem = NSMenuItem()
@@ -71,11 +144,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewItem.submenu = viewMenu
         mainMenu.addItem(viewItem)
 
-        for title in ["窗口", "帮助"] {
-            let item = NSMenuItem()
-            item.submenu = NSMenu(title: title)
-            mainMenu.addItem(item)
-        }
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(commandItem("显示所有窗口", action: #selector(NSApplication.arrangeInFront(_:)), key: "", modifiers: []))
+        windowMenu.addItem(commandItem("关闭窗口", action: #selector(NSWindow.performClose(_:)), key: "w", modifiers: .command))
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        let helpItem = NSMenuItem()
+        helpItem.submenu = NSMenu(title: "帮助")
+        mainMenu.addItem(helpItem)
 
         NSApp.mainMenu = mainMenu
     }

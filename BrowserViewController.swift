@@ -23,6 +23,16 @@ final class BrowserViewController: NSViewController {
     private var skippedItemCount = 0
     private var sorter = FileItemSorter()
     private var iconCache: [String: NSImage] = [:]
+    private var inlineRenameSourceURL: URL?
+    private var pendingInlineRenameURL: URL?
+    private var archiveBrowserControllers: [ZipArchiveBrowserController] = []
+    private var textFileViewerControllers: [TextFileViewerController] = []
+    private var compressionTask: Task<Void, Never>?
+    private var compressionProgressWindow: NSWindow?
+    private var compressionProgressIndicator: NSProgressIndicator?
+    private var compressionProgressLabel: NSTextField?
+    private var compressionStartedAt: Date?
+    private var initialSelectionURL: URL?
 
     private let splitView = NSSplitView()
     private let sidebar = NSOutlineView()
@@ -39,8 +49,9 @@ final class BrowserViewController: NSViewController {
 
     var currentURL: URL { session.currentURL }
 
-    init(initialURL: URL) {
+    init(initialURL: URL, initialSelectionURL: URL? = nil) {
         session = WindowSession(initialURL: initialURL)
+        self.initialSelectionURL = initialSelectionURL
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -58,7 +69,11 @@ final class BrowserViewController: NSViewController {
         for root in sidebarRoots where root.isSection {
             sidebar.expandItem(root)
         }
-        loadCurrentDirectory()
+        let restoring = initialSelectionURL.map {
+            WindowSession.HistoryEntry(url: currentURL, selectedIdentifiers: [$0.standardizedFileURL.path])
+        }
+        initialSelectionURL = nil
+        loadCurrentDirectory(restoring: restoring)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -150,7 +165,12 @@ final class BrowserViewController: NSViewController {
         tableView.onOpen = { [weak self] in self?.openSelection() }
         tableView.onNavigateUp = { [weak self] in self?.navigateUp() }
         tableView.onRename = { [weak self] in self?.renameSelectedItem() }
+        tableView.onCopy = { [weak self] in self?.copySelectedItems() }
+        tableView.onCut = { [weak self] in self?.cutSelectedItems() }
+        tableView.onPaste = { [weak self] in self?.pasteItems() }
+        tableView.onDropURLs = { [weak self] urls in self?.handleDroppedURLs(urls) ?? false }
         tableView.contextMenuProvider = { [weak self] row in self?.makeContextMenu(clickedRow: row) }
+        tableView.setDraggingSourceOperationMask(.copy, forLocal: false)
 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.textColor = .secondaryLabelColor
@@ -253,6 +273,10 @@ final class BrowserViewController: NSViewController {
                 skippedItemCount = result.skippedCount
                 updateSearchResults()
                 restoreSelection(entry?.selectedIdentifiers ?? [])
+                if let pendingURL = pendingInlineRenameURL {
+                    pendingInlineRenameURL = nil
+                    beginInlineRename(at: pendingURL)
+                }
             } catch is CancellationError {
             } catch {
                 guard url == currentURL else { return }
@@ -384,6 +408,8 @@ final class BrowserViewController: NSViewController {
         let item = items[row]
         if item.isDirectory && !item.isPackage {
             navigate(to: item.url)
+        } else if item.url.pathExtension.lowercased() == "zip" {
+            showZipArchive(item.url)
         } else if !NSWorkspace.shared.open(item.url) {
             presentMessage(title: "无法打开", message: "系统中没有可用于打开此项目的应用。")
         }
@@ -401,18 +427,39 @@ final class BrowserViewController: NSViewController {
 
         if clickedRow >= 0 {
             menu.addItem(menuItem("打开", action: #selector(openSelectedItems), enabled: !selectedItems().isEmpty))
+            let selectedApp = selectedItems().count == 1
+                && selectedItems().first?.isPackage == true
+                && selectedItems().first?.url.pathExtension.lowercased() == "app"
+            menu.addItem(menuItem("作为文件夹打开", action: #selector(openSelectedAppAsFolder), enabled: selectedApp))
+            menu.addItem(menuItem(
+                "打开为文本",
+                action: #selector(openSelectedItemAsText),
+                enabled: selectedItems().count == 1 && selectedItems().first?.isDirectory == false
+            ))
+            let isSearching = !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            menu.addItem(menuItem(
+                "打开所在目录",
+                action: #selector(openContainingDirectoryForSelection),
+                enabled: isSearching && selectedItems().count == 1
+            ))
             menu.addItem(menuItem("在 Terminal 中打开", action: #selector(openSelectionInTerminal), enabled: !selectedItems().isEmpty))
             menu.addItem(menuItem("重命名", action: #selector(renameSelectedItem), enabled: selectedItems().count == 1))
+            menu.addItem(.separator())
+            menu.addItem(makeNewItemMenu())
             menu.addItem(.separator())
             menu.addItem(menuItem("剪切", action: #selector(cutSelectedItems), enabled: !selectedItems().isEmpty))
             menu.addItem(menuItem("复制", action: #selector(copySelectedItems), enabled: !selectedItems().isEmpty))
             menu.addItem(menuItem("复制路径", action: #selector(copySelectedPaths), enabled: !selectedItems().isEmpty))
+            menu.addItem(.separator())
+            menu.addItem(menuItem("压缩到 ZIP", action: #selector(compressSelectedItems), enabled: !selectedItems().isEmpty))
             menu.addItem(.separator())
             menu.addItem(menuItem("删除", action: #selector(deleteSelectedItems), enabled: !selectedItems().isEmpty))
             menu.addItem(menuItem("永久删除", action: #selector(permanentlyDeleteSelectedItems), enabled: !selectedItems().isEmpty))
             menu.addItem(.separator())
             menu.addItem(menuItem("属性", action: #selector(showSelectionProperties), enabled: !selectedItems().isEmpty))
         } else {
+            menu.addItem(makeNewItemMenu())
+            menu.addItem(.separator())
             menu.addItem(menuItem("刷新", action: #selector(refresh), enabled: true))
             menu.addItem(menuItem("粘贴", action: #selector(pasteItems), enabled: FileClipboard.shared.snapshot != nil))
             menu.addItem(menuItem("在 Terminal 中打开", action: #selector(openCurrentDirectoryInTerminal), enabled: true))
@@ -423,48 +470,99 @@ final class BrowserViewController: NSViewController {
         return menu
     }
 
-    @objc private func renameSelectedItem() {
-        guard selectedItems().count == 1, let source = selectedItems().first else { return }
+    @objc private func openSelectedAppAsFolder() {
+        guard selectedItems().count == 1,
+              let item = selectedItems().first,
+              item.isPackage,
+              item.url.pathExtension.lowercased() == "app" else { return }
+        navigate(to: item.url)
+    }
+
+    @objc private func openSelectedItemAsText() {
+        guard selectedItems().count == 1, let item = selectedItems().first, !item.isDirectory else { return }
+        let controller = TextFileViewerController(fileURL: item.url)
+        controller.onClose = { [weak self, weak controller] in
+            guard let controller else { return }
+            self?.textFileViewerControllers.removeAll { $0 === controller }
+        }
+        textFileViewerControllers.append(controller)
+        controller.show()
+    }
+
+    @objc private func openContainingDirectoryForSelection() {
+        guard selectedItems().count == 1, let item = selectedItems().first else { return }
+        let containingDirectory = item.url.deletingLastPathComponent().standardizedFileURL
+        let selectionPath = item.url.standardizedFileURL.path
+        searchField.stringValue = ""
+        if containingDirectory == currentURL.standardizedFileURL {
+            loadCurrentDirectory(restoring: .init(url: currentURL, selectedIdentifiers: [selectionPath]))
+        } else {
+            session.navigate(to: containingDirectory, currentState: currentHistoryEntry())
+            loadCurrentDirectory(restoring: .init(url: containingDirectory, selectedIdentifiers: [selectionPath]))
+        }
+    }
+
+    private func makeNewItemMenu() -> NSMenuItem {
+        let item = NSMenuItem(title: "新建", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "新建")
+        submenu.addItem(menuItem("文件夹", action: #selector(createNewFolder), enabled: true))
+        submenu.addItem(menuItem("文本文档 (.txt)", action: #selector(createNewTextDocument), enabled: true))
+        item.submenu = submenu
+        return item
+    }
+
+    @objc private func createNewFolder() {
+        createNewItem(kind: .folder)
+    }
+
+    @objc private func createNewTextDocument() {
+        createNewItem(kind: .textDocument)
+    }
+
+    private func createNewItem(kind: FileOperationService.NewItemKind) {
+        let destinationDirectory = currentURL
         Task { [weak self] in
-            guard let self, let newName = await promptForNewName(currentName: source.name) else { return }
+            guard let self else { return }
             do {
-                let destination = try await operationService.rename(source.url, to: newName)
+                let destination = try await operationService.createItem(in: destinationDirectory, kind: kind)
+                guard destinationDirectory == currentURL else { return }
+                searchField.stringValue = ""
+                pendingInlineRenameURL = destination
                 loadCurrentDirectory(restoring: .init(
                     url: currentURL,
                     selectedIdentifiers: [destination.standardizedFileURL.path]
                 ))
-                statusLabel.stringValue = "已重命名为 \(destination.lastPathComponent)"
+                statusLabel.stringValue = "已创建 \(destination.lastPathComponent)"
             } catch {
-                presentError(title: "无法重命名", error: error)
+                presentError(title: "无法新建项目", error: error)
             }
         }
     }
 
-    private func promptForNewName(currentName: String) async -> String? {
-        guard let window = view.window else { return nil }
-        let alert = NSAlert()
-        alert.messageText = "重命名"
-        alert.informativeText = "请输入新的名称："
-        alert.addButton(withTitle: "确定")
-        alert.addButton(withTitle: "取消")
+    @objc private func renameSelectedItem() {
+        guard selectedItems().count == 1, let source = selectedItems().first else { return }
+        beginInlineRename(at: source.url)
+    }
 
-        let field = NSTextField(string: currentName)
-        field.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
+    private func beginInlineRename(at url: URL) {
+        guard let row = items.firstIndex(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) else { return }
+        tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        tableView.scrollRowToVisible(row)
+        guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView,
+              let field = cell.textField else { return }
 
-        let response = await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
-            alert.window.makeFirstResponder(field)
-            let baseName = (currentName as NSString).deletingPathExtension
-            let selectionLength = (currentName as NSString).pathExtension.isEmpty ? currentName.utf16.count : baseName.utf16.count
-            field.currentEditor()?.selectedRange = NSRange(
-                location: 0,
-                length: selectionLength
-            )
-        }
-        guard response == .alertFirstButtonReturn else { return nil }
-        return field.stringValue
+        inlineRenameSourceURL = items[row].url
+        field.delegate = self
+        field.isEditable = true
+        field.isSelectable = true
+        field.isBezeled = true
+        field.drawsBackground = true
+        view.window?.makeFirstResponder(field)
+
+        let currentName = field.stringValue
+        let baseName = (currentName as NSString).deletingPathExtension
+        let selectionLength = (currentName as NSString).pathExtension.isEmpty ? currentName.utf16.count : baseName.utf16.count
+        field.currentEditor()?.selectedRange = NSRange(location: 0, length: selectionLength)
     }
 
     @objc private func copySelectedItems() {
@@ -473,10 +571,163 @@ final class BrowserViewController: NSViewController {
         statusLabel.stringValue = "已复制 \(urls.count) 个项目"
     }
 
+    @objc private func compressSelectedItems() {
+        let sources = selectedItems().map(\.url)
+        guard !sources.isEmpty else { return }
+        let destinationDirectory = currentURL
+        statusLabel.stringValue = "正在压缩 \(sources.count) 个项目…"
+        showCompressionProgress()
+        compressionTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let archive = try await operationService.compressToZip(sources, in: destinationDirectory) { [weak self] progress in
+                    Task { @MainActor in self?.updateCompressionProgress(progress) }
+                }
+                closeCompressionProgress()
+                guard destinationDirectory == currentURL else { return }
+                searchField.stringValue = ""
+                loadCurrentDirectory(restoring: .init(
+                    url: currentURL,
+                    selectedIdentifiers: [archive.standardizedFileURL.path]
+                ))
+                statusLabel.stringValue = "已创建 \(archive.lastPathComponent)"
+            } catch is CancellationError {
+                closeCompressionProgress()
+                statusLabel.stringValue = "压缩已取消"
+            } catch {
+                closeCompressionProgress()
+                presentError(title: "无法压缩", error: error)
+            }
+        }
+    }
+
+    private func showCompressionProgress() {
+        guard let parent = view.window else { return }
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 132),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "正在压缩"
+        let label = NSTextField(labelWithString: "正在计算文件大小…")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.lineBreakMode = .byTruncatingMiddle
+        let indicator = NSProgressIndicator()
+        indicator.translatesAutoresizingMaskIntoConstraints = false
+        indicator.isIndeterminate = false
+        indicator.minValue = 0
+        indicator.maxValue = 100
+        indicator.doubleValue = 0
+        window.contentView?.addSubview(label)
+        window.contentView?.addSubview(indicator)
+        if let content = window.contentView {
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+                label.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+                label.topAnchor.constraint(equalTo: content.topAnchor, constant: 26),
+                indicator.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+                indicator.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+                indicator.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 16)
+            ])
+        }
+        compressionProgressWindow = window
+        compressionProgressIndicator = indicator
+        compressionProgressLabel = label
+        compressionStartedAt = Date()
+        parent.beginSheet(window)
+    }
+
+    private func updateCompressionProgress(_ progress: FileOperationService.ArchiveProgress) {
+        let percent = max(0, min(progress.fraction, 1))
+        compressionProgressIndicator?.doubleValue = percent * 100
+        let byteText = ByteCountFormatter.string(fromByteCount: progress.totalBytes, countStyle: .file)
+        var etaText = "正在估算剩余时间"
+        if let startedAt = compressionStartedAt, percent > 0.02, percent < 1 {
+            let elapsed = Date().timeIntervalSince(startedAt)
+            let remaining = max(0, elapsed / percent - elapsed)
+            etaText = "预计剩余 \(formatDuration(remaining))"
+        } else if percent >= 1 {
+            etaText = "已完成"
+        }
+        compressionProgressLabel?.stringValue = "\(progress.phase.rawValue) · \(Int(percent * 100))% · \(byteText) · \(etaText)"
+    }
+
+    private func formatDuration(_ seconds: TimeInterval) -> String {
+        let rounded = max(1, Int(seconds.rounded()))
+        if rounded < 60 { return "\(rounded) 秒" }
+        return "\(rounded / 60) 分 \(rounded % 60) 秒"
+    }
+
+    private func closeCompressionProgress() {
+        if let sheet = compressionProgressWindow, let parent = sheet.sheetParent {
+            parent.endSheet(sheet)
+        }
+        compressionProgressWindow = nil
+        compressionProgressIndicator = nil
+        compressionProgressLabel = nil
+        compressionStartedAt = nil
+        compressionTask = nil
+    }
+
+    private func showZipArchive(_ archiveURL: URL) {
+        let controller = ZipArchiveBrowserController(
+            archiveURL: archiveURL,
+            currentDirectory: currentURL,
+            service: operationService
+        ) { [weak self] in
+            self?.refresh()
+        }
+        controller.onClose = { [weak self, weak controller] in
+            guard let controller else { return }
+            self?.archiveBrowserControllers.removeAll { $0 === controller }
+        }
+        archiveBrowserControllers.append(controller)
+        controller.show()
+    }
+
     @objc private func cutSelectedItems() {
         let urls = selectedItems().map(\.url)
         FileClipboard.shared.store(urls, operation: .cut)
         statusLabel.stringValue = "已剪切 \(urls.count) 个项目"
+    }
+
+    private func handleDroppedURLs(_ urls: [URL]) -> Bool {
+        let sources = urls.filter { $0.standardizedFileURL != currentURL.standardizedFileURL }
+        guard !sources.isEmpty else { return false }
+        let destinationDirectory = currentURL
+        Task { [weak self] in
+            guard let self else { return }
+            var completed = 0
+            var failures: [(URL, Error)] = []
+            for source in sources {
+                var destination = destinationDirectory.appendingPathComponent(source.lastPathComponent)
+                var overwrite = false
+                var shouldSkip = false
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    switch await collisionChoice(for: source.lastPathComponent) {
+                    case .overwrite: overwrite = true
+                    case .skip: continue
+                    case .keepBoth: destination = availableCopyDestination(for: destination)
+                    case .cancel: shouldSkip = true
+                    }
+                }
+                if shouldSkip { continue }
+                do {
+                    try await operationService.place(source: source, at: destination, operation: .copy, overwrite: overwrite)
+                    completed += 1
+                } catch {
+                    failures.append((source, error))
+                }
+            }
+            refresh()
+            if let first = failures.first {
+                presentMessage(title: "部分拖放项目失败", message: "成功 \(completed) 项，失败 \(failures.count) 项。\n\(first.0.path)\n\(first.1.localizedDescription)")
+            } else {
+                statusLabel.stringValue = "已复制 \(completed) 个项目"
+            }
+        }
+        return true
     }
 
     private enum CollisionChoice {
@@ -636,6 +887,10 @@ final class BrowserViewController: NSViewController {
             navigate(to: item.url)
             return
         }
+        if selection.count == 1, let item = selection.first, item.url.pathExtension.lowercased() == "zip" {
+            showZipArchive(item.url)
+            return
+        }
         if selection.count > 10 {
             let alert = NSAlert()
             alert.messageText = "打开多个项目？"
@@ -646,6 +901,9 @@ final class BrowserViewController: NSViewController {
         }
         for item in selection {
             if item.isDirectory && !item.isPackage {
+                continue
+            }
+            if item.url.pathExtension.lowercased() == "zip" {
                 continue
             }
             if !NSWorkspace.shared.open(item.url) {
@@ -759,6 +1017,11 @@ final class BrowserViewController: NSViewController {
 extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard items.indices.contains(row) else { return nil }
+        return items[row].url as NSURL
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let tableColumn, items.indices.contains(row) else { return nil }
         let item = items[row]
@@ -768,10 +1031,16 @@ extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
             let cell = NSTableCellView()
             cell.identifier = id
             let icon = NSImageView()
-            let label = NSTextField(labelWithString: "")
+            let label = isNameColumn ? NSTextField(string: "") : NSTextField(labelWithString: "")
             icon.translatesAutoresizingMaskIntoConstraints = false
             label.translatesAutoresizingMaskIntoConstraints = false
             label.lineBreakMode = .byTruncatingMiddle
+            if isNameColumn {
+                label.isEditable = false
+                label.isSelectable = false
+                label.isBezeled = false
+                label.drawsBackground = false
+            }
             if isNameColumn {
                 cell.imageView = icon
                 cell.addSubview(icon)
@@ -953,7 +1222,45 @@ extension BrowserViewController: NSToolbarDelegate {
 
 extension BrowserViewController: NSSearchFieldDelegate {
     func controlTextDidChange(_ notification: Notification) {
+        guard notification.object as? NSSearchField === searchField else { return }
         updateSearchResults()
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField,
+              field !== searchField,
+              let sourceURL = inlineRenameSourceURL else { return }
+
+        inlineRenameSourceURL = nil
+        field.isEditable = false
+        field.isSelectable = false
+        field.isBezeled = false
+        field.drawsBackground = false
+
+        let movement = notification.userInfo?["NSTextMovement"] as? Int
+        if movement == NSTextMovement.cancel.rawValue {
+            field.stringValue = sourceURL.lastPathComponent
+            return
+        }
+
+        let newName = field.stringValue
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let destination = try await operationService.rename(sourceURL, to: newName)
+                loadCurrentDirectory(restoring: .init(
+                    url: currentURL,
+                    selectedIdentifiers: [destination.standardizedFileURL.path]
+                ))
+                statusLabel.stringValue = "已重命名为 \(destination.lastPathComponent)"
+            } catch {
+                loadCurrentDirectory(restoring: .init(
+                    url: currentURL,
+                    selectedIdentifiers: [sourceURL.standardizedFileURL.path]
+                ))
+                presentError(title: "无法重命名", error: error)
+            }
+        }
     }
 }
 

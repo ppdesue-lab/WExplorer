@@ -53,8 +53,6 @@ struct FileItemSorter: Sendable {
 
     func sort(_ items: [FileSystemItem]) -> [FileSystemItem] {
         items.sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-
             let order: ComparisonResult
             switch column {
             case .name:
